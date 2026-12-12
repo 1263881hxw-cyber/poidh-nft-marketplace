@@ -82,7 +82,7 @@ See [DEPLOY.md](DEPLOY.md). Deployed addresses:
 | Base | _pending deployment_ | |
 | Ethereum | _pending deployment_ | |
 
-Live app: _pending deployment_
+Live app: https://1263881hxw-cyber.github.io/poidh-nft-marketplace/ (contracts pending deployment)
 
 ## License
 
