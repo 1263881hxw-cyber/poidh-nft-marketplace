@@ -1,0 +1,329 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>poidh NFT Marketplace</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: system-ui, -apple-system, sans-serif; background: #0e0e12; color: #f2f2f5; }
+  header { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; justify-content: space-between;
+           padding: 16px 20px; border-bottom: 1px solid #26262e; position: sticky; top: 0; background: #0e0e12; z-index: 5; }
+  h1 { font-size: 20px; margin: 0; }
+  h2 { font-size: 16px; margin: 28px 20px 12px; }
+  button { background: #f5c518; color: #111; border: 0; border-radius: 8px; padding: 9px 14px;
+           font-weight: 600; cursor: pointer; }
+  button.secondary { background: #26262e; color: #f2f2f5; }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 16px; padding: 0 20px 8px; }
+  .card { background: #17171d; border: 1px solid #26262e; border-radius: 12px; overflow: hidden; }
+  .card img { width: 100%; aspect-ratio: 1; object-fit: cover; background: #22222a; display: block; }
+  .card .body { padding: 12px; display: grid; gap: 6px; font-size: 14px; }
+  .badge { display: inline-block; background: #26262e; border-radius: 999px; padding: 2px 9px; font-size: 12px; }
+  .muted { color: #a7a7b3; font-size: 13px; word-break: break-all; }
+  .price { font-size: 17px; font-weight: 700; }
+  #status { padding: 10px 20px; color: #a7a7b3; font-size: 14px; white-space: pre-wrap; }
+  .panel { margin: 0 20px 16px; background: #17171d; border: 1px solid #26262e; border-radius: 12px; padding: 14px; }
+  input, select { background: #0e0e12; color: #f2f2f5; border: 1px solid #33333d; border-radius: 8px; padding: 9px; }
+  .row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+  a { color: #f5c518; }
+</style>
+</head>
+<body>
+<header>
+  <h1>poidh NFT Marketplace</h1>
+  <div class="row">
+    <span id="account" class="muted"></span>
+    <button id="connect">Connect wallet</button>
+  </div>
+</header>
+<div id="status">Loading listings…</div>
+
+<h2>Active listings (Ethereum · Base · Arbitrum)</h2>
+<div id="listings" class="grid"></div>
+
+<h2>Your poidh NFTs</h2>
+<div class="panel">
+  <div class="row">
+    <select id="ownNetwork"></select>
+    <select id="ownCollection"></select>
+    <input id="ownTokenId" type="number" min="0" placeholder="Token ID" style="width:130px">
+    <input id="listPrice" type="number" min="0" step="0.0001" placeholder="Price (ETH)" style="width:140px">
+    <button id="checkOwn" class="secondary">Check ownership</button>
+    <button id="listBtn" disabled>Approve &amp; list</button>
+  </div>
+  <div id="ownInfo" class="muted" style="margin-top:10px">Connect a wallet, then check a token you own to list it. Listing escrows the NFT in the marketplace contract.</div>
+  <div id="ownedScan" class="grid" style="padding:12px 0 0"></div>
+</div>
+
+<h2>Your ETH proceeds (pull payments)</h2>
+<div class="panel" id="proceeds">Connect a wallet to see claimable ETH per network.</div>
+
+<footer class="muted" style="padding:20px">
+  Immutable, permissionless marketplace contracts — no admin, no marketplace fee,
+  ERC2981 royalties respected where supported, proceeds claimed via pull payments.
+  Contracts: <span id="contractLinks"></span>
+</footer>
+
+<script src="https://cdn.jsdelivr.net/npm/ethers@6.13.4/dist/ethers.umd.min.js"></script>
+<script src="config.js"></script>
+<script>
+const CFG = window.POIDH_CONFIG;
+const ERC721_ABI = [
+  "function ownerOf(uint256) view returns (address)",
+  "function tokenURI(uint256) view returns (string)",
+  "function approve(address,uint256)",
+  "function getApproved(uint256) view returns (address)",
+  "function isApprovedForAll(address,address) view returns (bool)",
+  "event Transfer(address indexed from, address indexed to, uint256 indexed tokenId)"
+];
+let account = null;
+
+const $ = id => document.getElementById(id);
+const short = a => a ? a.slice(0, 6) + "…" + a.slice(-4) : "";
+function setStatus(msg) { $("status").textContent = msg; }
+function ipfs(url) {
+  if (!url) return "";
+  if (url.startsWith("ipfs://")) return "https://ipfs.io/ipfs/" + url.slice(7);
+  return url;
+}
+async function fetchMetadata(uri) {
+  try {
+    const r = await fetch(ipfs(uri));
+    if (!r.ok) return {};
+    return await r.json();
+  } catch { return {}; }
+}
+function readProvider(net) { return new ethers.JsonRpcProvider(CFG.NETWORKS[net].rpc); }
+function marketRead(net) {
+  const addr = CFG.MARKETPLACE_ADDRESSES[net];
+  if (!addr) return null;
+  return new ethers.Contract(addr, CFG.MARKETPLACE_ABI, readProvider(net));
+}
+
+// Reconstruct active listings from Listed/Cancelled/Purchased events, then
+// verify each against the on-chain listings() mapping. Any third-party
+// frontend can do exactly the same — no indexer or backend is involved.
+async function loadListings() {
+  const cards = [];
+  let deployed = 0;
+  for (const net of Object.keys(CFG.NETWORKS)) {
+    const market = marketRead(net);
+    if (!market) continue;
+    deployed++;
+    try {
+      const [listed, cancelled, purchased] = await Promise.all([
+        market.queryFilter(market.filters.Listed(), CFG.DEPLOY_BLOCKS[net] || 0, "latest"),
+        market.queryFilter(market.filters.Cancelled(), CFG.DEPLOY_BLOCKS[net] || 0, "latest"),
+        market.queryFilter(market.filters.Purchased(), CFG.DEPLOY_BLOCKS[net] || 0, "latest")
+      ]);
+      const active = new Map();
+      const all = [
+        ...listed.map(e => ({ e, kind: "list" })),
+        ...cancelled.map(e => ({ e, kind: "end" })),
+        ...purchased.map(e => ({ e, kind: "end" }))
+      ].sort((a, b) => a.e.blockNumber - b.e.blockNumber || a.e.index - b.e.index);
+      for (const { e, kind } of all) {
+        const key = e.args.collection.toLowerCase() + ":" + e.args.tokenId.toString();
+        if (kind === "list") active.set(key, e); else active.delete(key);
+      }
+      for (const e of active.values()) {
+        const { collection, tokenId } = e.args;
+        const [seller, price] = await market.listings(collection, tokenId);
+        if (seller === ethers.ZeroAddress) continue;
+        const col = CFG.NETWORKS[net].collections.find(c => c.address.toLowerCase() === collection.toLowerCase());
+        cards.push({ net, collection, version: col ? col.version : "?", tokenId, seller, price });
+      }
+    } catch (err) {
+      console.warn(net, err);
+    }
+  }
+  const box = $("listings");
+  box.innerHTML = "";
+  if (!deployed) {
+    setStatus("Marketplace contracts are not deployed yet — addresses will appear here after deployment.");
+    return;
+  }
+  if (!cards.length) {
+    setStatus("No active listings yet. Be the first to list a poidh NFT below.");
+    return;
+  }
+  setStatus(cards.length + " active listing(s) across Ethereum, Base and Arbitrum.");
+  for (const c of cards) box.appendChild(await listingCard(c));
+}
+
+async function listingCard(c) {
+  const nft = new ethers.Contract(c.collection, ERC721_ABI, readProvider(c.net));
+  let meta = {};
+  try { meta = await fetchMetadata(await nft.tokenURI(c.tokenId)); } catch {}
+  const el = document.createElement("div");
+  el.className = "card";
+  const mine = account && account.toLowerCase() === c.seller.toLowerCase();
+  el.innerHTML = `
+    <img alt="" src="${ipfs(meta.image || "")}" onerror="this.style.display='none'">
+    <div class="body">
+      <div><span class="badge">${CFG.NETWORKS[c.net].name}</span>
+           <span class="badge">poidh ${c.version}</span></div>
+      <div>${meta.name ? escapeHtml(meta.name) : "poidh NFT #" + c.tokenId}</div>
+      <div class="muted">Token #${c.tokenId} · seller ${short(c.seller)}</div>
+      <div class="price">${ethers.formatEther(c.price)} ETH</div>
+      <button ${mine ? "disabled" : ""}>${mine ? "Your listing" : "Buy"}</button>
+      ${mine ? '<button class="secondary">Cancel listing</button>' : ""}
+    </div>`;
+  const [buyBtn, cancelBtn] = el.querySelectorAll("button");
+  if (!mine) buyBtn.onclick = () => buy(c);
+  if (cancelBtn) cancelBtn.onclick = () => cancel(c);
+  return el;
+}
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"']/g, ch => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[ch]));
+}
+
+async function signerFor(net) {
+  if (!window.ethereum) throw new Error("No wallet found. Install MetaMask or another EVM wallet.");
+  const chainId = CFG.NETWORKS[net].chainId;
+  try {
+    await window.ethereum.request({ method: "wallet_switchEthereumChain",
+      params: [{ chainId: "0x" + chainId.toString(16) }] });
+  } catch (e) {
+    if (e.code === 4902) {
+      await window.ethereum.request({ method: "wallet_addEthereumChain", params: [{
+        chainId: "0x" + chainId.toString(16), chainName: CFG.NETWORKS[net].name,
+        rpcUrls: [CFG.NETWORKS[net].rpc], nativeCurrency: { name: "Ether", symbol: "ETH", decimals: 18 }
+      }]});
+    } else throw e;
+  }
+  const provider = new ethers.BrowserProvider(window.ethereum);
+  return provider.getSigner();
+}
+async function marketWrite(net) {
+  return new ethers.Contract(CFG.MARKETPLACE_ADDRESSES[net], CFG.MARKETPLACE_ABI, await signerFor(net));
+}
+async function buy(c) {
+  try {
+    setStatus("Confirm the purchase in your wallet…");
+    const market = await marketWrite(c.net);
+    const tx = await market.buy(c.collection, c.tokenId, { value: c.price });
+    setStatus("Purchase sent: " + tx.hash + " — waiting for confirmation…");
+    await tx.wait();
+    setStatus("Purchased. The NFT is in your wallet; seller proceeds are claimable by the seller.");
+    loadListings(); loadProceeds();
+  } catch (e) { setStatus("Buy failed: " + (e.shortMessage || e.message)); }
+}
+async function cancel(c) {
+  try {
+    const market = await marketWrite(c.net);
+    const tx = await market.cancel(c.collection, c.tokenId);
+    await tx.wait();
+    setStatus("Listing cancelled; NFT returned to your wallet.");
+    loadListings();
+  } catch (e) { setStatus("Cancel failed: " + (e.shortMessage || e.message)); }
+}
+
+async function connect() {
+  if (!window.ethereum) { setStatus("No wallet found. Install MetaMask or another EVM wallet."); return; }
+  const accounts = await window.ethereum.request({ method: "eth_requestAccounts" });
+  account = accounts[0];
+  $("account").textContent = short(account);
+  $("connect").textContent = "Connected";
+  loadListings(); loadProceeds();
+}
+$("connect").onclick = connect;
+
+async function loadProceeds() {
+  if (!account) return;
+  const rows = [];
+  for (const net of Object.keys(CFG.NETWORKS)) {
+    const market = marketRead(net);
+    if (!market) { rows.push(`<div class="row"><span class="badge">${CFG.NETWORKS[net].name}</span> not deployed yet</div>`); continue; }
+    try {
+      const owed = await market.pendingWithdrawals(account);
+      rows.push(`<div class="row" style="margin:6px 0"><span class="badge">${CFG.NETWORKS[net].name}</span>
+        <strong>${ethers.formatEther(owed)} ETH</strong>
+        <button data-net="${net}" ${owed === 0n ? "disabled" : ""}>Withdraw</button></div>`);
+    } catch { rows.push(`<div class="row"><span class="badge">${CFG.NETWORKS[net].name}</span> read failed</div>`); }
+  }
+  $("proceeds").innerHTML = rows.join("");
+  $("proceeds").querySelectorAll("button[data-net]").forEach(b => b.onclick = async () => {
+    try {
+      const market = await marketWrite(b.dataset.net);
+      const tx = await market.withdraw();
+      await tx.wait();
+      setStatus("Withdrawn on " + CFG.NETWORKS[b.dataset.net].name + ".");
+      loadProceeds();
+    } catch (e) { setStatus("Withdraw failed: " + (e.shortMessage || e.message)); }
+  });
+}
+
+// --- list your NFT ---
+function fillOwnSelectors() {
+  $("ownNetwork").innerHTML = Object.keys(CFG.NETWORKS)
+    .map(n => `<option value="${n}">${CFG.NETWORKS[n].name}</option>`).join("");
+  const fillCols = () => {
+    $("ownCollection").innerHTML = CFG.NETWORKS[$("ownNetwork").value].collections
+      .map(c => `<option value="${c.address}">poidh ${c.version}</option>`).join("");
+  };
+  $("ownNetwork").onchange = fillCols;
+  fillCols();
+}
+$("checkOwn").onclick = async () => {
+  const net = $("ownNetwork").value, collection = $("ownCollection").value;
+  const tokenId = $("ownTokenId").value;
+  if (tokenId === "") { $("ownInfo").textContent = "Enter a token ID."; return; }
+  const nft = new ethers.Contract(collection, ERC721_ABI, readProvider(net));
+  try {
+    const owner = await nft.ownerOf(tokenId);
+    const meta = await fetchMetadata(await nft.tokenURI(tokenId).catch(() => ""));
+    const mine = account && owner.toLowerCase() === account.toLowerCase();
+    $("ownInfo").innerHTML =
+      `${meta.name ? escapeHtml(meta.name) + " · " : ""}owner ${short(owner)}` +
+      (mine ? " — that's you. Set a price and list it." : " — not your wallet" + (account ? "." : " (connect first)."));
+    $("listBtn").disabled = !mine || !CFG.MARKETPLACE_ADDRESSES[net];
+    if (mine && !CFG.MARKETPLACE_ADDRESSES[net]) $("ownInfo").textContent += " Marketplace not deployed on this network yet.";
+  } catch (e) {
+    $("ownInfo").textContent = "Could not read token: " + (e.shortMessage || e.message);
+    $("listBtn").disabled = true;
+  }
+};
+$("listBtn").onclick = async () => {
+  const net = $("ownNetwork").value, collection = $("ownCollection").value;
+  const tokenId = $("ownTokenId").value;
+  const priceEth = $("listPrice").value;
+  if (!priceEth || Number(priceEth) <= 0) { $("ownInfo").textContent = "Enter a price above 0 ETH."; return; }
+  try {
+    const signer = await signerFor(net);
+    const marketAddr = CFG.MARKETPLACE_ADDRESSES[net];
+    const nft = new ethers.Contract(collection, ERC721_ABI, signer);
+    const approved = (await nft.getApproved(tokenId)).toLowerCase() === marketAddr.toLowerCase()
+      || await nft.isApprovedForAll(account, marketAddr);
+    if (!approved) {
+      $("ownInfo").textContent = "Approving marketplace to escrow this NFT…";
+      await (await nft.approve(marketAddr, tokenId)).wait();
+    }
+    const market = new ethers.Contract(marketAddr, CFG.MARKETPLACE_ABI, signer);
+    $("ownInfo").textContent = "Listing…";
+    const tx = await market.list(collection, tokenId, ethers.parseEther(priceEth));
+    await tx.wait();
+    $("ownInfo").textContent = "Listed. Your NFT is escrowed in the marketplace until sold or cancelled.";
+    loadListings();
+  } catch (e) { $("ownInfo").textContent = "List failed: " + (e.shortMessage || e.message); }
+};
+
+$("contractLinks").innerHTML = Object.keys(CFG.NETWORKS).map(net => {
+  const addr = CFG.MARKETPLACE_ADDRESSES[net];
+  return addr
+    ? `<a href="${CFG.NETWORKS[net].explorer}/address/${addr}" target="_blank" rel="noopener">${CFG.NETWORKS[net].name} ${short(addr)}</a>`
+    : `${CFG.NETWORKS[net].name}: pending deployment`;
+}).join(" · ");
+
+fillOwnSelectors();
+loadListings();
+if (window.ethereum) {
+  window.ethereum.request({ method: "eth_accounts" }).then(a => {
+    if (a.length) { account = a[0]; $("account").textContent = short(account); $("connect").textContent = "Connected"; loadProceeds(); }
+  }).catch(() => {});
+}
+</script>
+</body>
+</html>
